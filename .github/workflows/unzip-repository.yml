@@ -1,0 +1,123 @@
+name: Unzip repository archives
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: ZIP file to extract (relative to the repository root)
+        required: true
+        default: SolForgeWallet-Android-Kotlin.zip
+      destination:
+        description: Destination directory (relative to the repository root)
+        required: true
+        default: .
+  push:
+    paths:
+      - "**/*.zip"
+
+permissions:
+  contents: write
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select archive
+        id: archive
+        shell: bash
+        env:
+          INPUT_ZIP_FILE: ${{ inputs.zip_file }}
+        run: |
+          if [ -n "$INPUT_ZIP_FILE" ]; then
+            zip_file="$INPUT_ZIP_FILE"
+          else
+            zip_file="$(find . -type f -name '*.zip' -print -quit | sed 's|^\./||')"
+          fi
+
+          if [ -z "$zip_file" ] || [ ! -f "$zip_file" ]; then
+            echo "No ZIP archive found." >&2
+            exit 1
+          fi
+
+          echo "zip_file=$zip_file" >> "$GITHUB_OUTPUT"
+
+      - name: Extract archive safely
+        env:
+          ZIP_FILE: ${{ steps.archive.outputs.zip_file }}
+          DESTINATION: ${{ inputs.destination || '.' }}
+        run: |
+          python3 <<'PY'
+          import os
+          import shutil
+          import stat
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          zip_file = Path(os.environ["ZIP_FILE"])
+          destination = Path(os.environ["DESTINATION"] or ".")
+          repository = Path.cwd()
+
+          if destination.is_absolute():
+              raise SystemExit("Destination must be relative to the repository root.")
+
+          destination = (repository / destination).resolve()
+          if destination != repository and repository not in destination.parents:
+              raise SystemExit("Destination escapes the repository.")
+
+          destination.mkdir(parents=True, exist_ok=True)
+
+          with tempfile.TemporaryDirectory() as temp_dir:
+              extracted = Path(temp_dir)
+
+              with zipfile.ZipFile(zip_file, "r") as archive:
+                  for member in archive.infolist():
+                      name = member.filename
+                      if "\\" in name or name.startswith("/"):
+                          raise SystemExit(f"Unsafe archive path: {name}")
+
+                      normalized = Path(name)
+                      if ".." in normalized.parts:
+                          raise SystemExit(f"Unsafe archive path: {name}")
+
+                      mode = member.external_attr >> 16
+                      if stat.S_ISLNK(mode):
+                          raise SystemExit(f"Archive contains a symbolic link: {name}")
+
+                  archive.extractall(extracted)
+
+              entries = list(extracted.iterdir())
+              if len(entries) == 1 and entries[0].is_dir():
+                  source = entries[0]
+              else:
+                  source = extracted
+
+              for item in source.iterdir():
+                  target = destination / item.name
+                  if item.is_dir():
+                      shutil.copytree(item, target, dirs_exist_ok=True)
+                  else:
+                      shutil.copy2(item, target)
+
+          print(f"Extracted {zip_file} into {destination.relative_to(repository)}")
+          PY
+
+      - name: Commit extracted files
+        env:
+          ZIP_FILE: ${{ steps.archive.outputs.zip_file }}
+          DESTINATION: ${{ inputs.destination || '.' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No extracted file changes."
+            exit 0
+          fi
+
+          git diff --cached --stat
+          git commit -m "Unzip $ZIP_FILE into $DESTINATION"
+          git push
